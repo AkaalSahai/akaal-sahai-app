@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../hooks/useAuth'
 
@@ -9,6 +9,7 @@ export default function BroadcastBanner() {
   const [visible, setVisible] = useState(false)
   const [checked, setChecked] = useState(false)
   const [busy, setBusy] = useState(false)
+  const savingRef = useRef(false)
 
   useEffect(() => {
     if (!profile?.id) return
@@ -26,13 +27,16 @@ export default function BroadcastBanner() {
         // Has this user already acknowledged this exact broadcast? Checked
         // server-side so it's consistent across every device/browser they
         // use, not just the one they dismissed it on.
-        const { data: ack } = await supabase
+        // If the check itself fails (weak signal, login still waking up) we
+        // can't tell, so stay hidden and check again next time - showing it
+        // anyway re-asked teachers who had already acknowledged (28-11-2026).
+        const { data: ack, error: ackErr } = await supabase
           .from('broadcast_acknowledgments')
           .select('id')
           .eq('broadcast_id', s.broadcast_id)
           .eq('acknowledged_by', profile.id)
           .maybeSingle()
-        if (ack) return
+        if (ackErr || ack) return
 
         setMessage(s.broadcast_message)
         setBroadcastId(s.broadcast_id)
@@ -41,13 +45,19 @@ export default function BroadcastBanner() {
   }, [profile?.id])
 
   async function acknowledge() {
-    if (!checked || busy) return
+    // savingRef blocks a second tap before React has re-rendered with busy=true
+    if (!checked || busy || savingRef.current) return
+    savingRef.current = true
     setBusy(true)
+    // ignoreDuplicates = "if they've already acknowledged, that's fine, do
+    // nothing". A normal upsert tries to UPDATE the existing row, which the
+    // table deliberately doesn't allow, and showed teachers an RLS error.
     const { error } = await supabase.from('broadcast_acknowledgments').upsert({
       broadcast_id: broadcastId,
       acknowledged_by: profile.id,
       acknowledged_by_name: profile.name || 'Unknown',
-    }, { onConflict: 'broadcast_id,acknowledged_by' })
+    }, { onConflict: 'broadcast_id,acknowledged_by', ignoreDuplicates: true })
+    savingRef.current = false
     setBusy(false)
     if (error) {
       alert('Could not record your acknowledgment: ' + error.message)
