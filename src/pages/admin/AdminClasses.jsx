@@ -578,7 +578,7 @@ export default function AdminClasses({ readOnly }) {
                         No students enrolled yet — search below to add some.
                       </div>
                     ) : (
-                      <div style={{ borderRadius: 8, border: '1px solid var(--border)', overflow: 'hidden' }}>
+                      <div style={{ borderRadius: 8, border: '1px solid var(--border)', overflowX: 'auto', overflowY: 'hidden', WebkitOverflowScrolling: 'touch' }}>
                         <table style={{ width: '100%', fontSize: '.82rem', borderCollapse: 'collapse' }}>
                           <thead>
                             <tr style={{ background: meta.bg }}>
