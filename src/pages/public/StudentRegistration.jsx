@@ -1,9 +1,20 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import PhoneInput from '../../components/PhoneInput'
 import { supabase } from '../../lib/supabase'
 import MedicalQuestion from '../../components/MedicalQuestion'
 import { medicalError, medicalPayload } from '../../lib/medical'
+import { withRetry } from '../../lib/retry'
+
+// A fresh ID for one application, made on the phone so a retry can't create a
+// second copy (crypto.randomUUID needs https - the live site always is)
+function newApplicationId() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID()
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = Math.random() * 16 | 0
+    return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16)
+  })
+}
 
 /* ── inline styles ── */
 const S = {
@@ -270,6 +281,9 @@ export default function StudentRegistration() {
   const [errors, setErrors]     = useState({})
   const [busy, setBusy]         = useState(false)
   const [done, setDone]         = useState(false)
+  // The ID this application is sent with - kept across retries and re-taps
+  // of Submit, so it can only ever be saved once; cleared for the next child
+  const appIdRef = useRef(null)
   const [settings, setSettings] = useState(null)
 
   useEffect(() => {
@@ -290,6 +304,7 @@ export default function StudentRegistration() {
     }))
     setErrors({})
     setDone(false)
+    appIdRef.current = null
     window.scrollTo(0, 0)
   }
 
@@ -327,17 +342,23 @@ export default function StudentRegistration() {
     if (Object.keys(errs).length) { setErrors(errs); return }
     setBusy(true)
     try {
-      const { error } = await supabase.from('parent_applications').insert({
+      if (!appIdRef.current) appIdRef.current = newApplicationId()
+      // Retried if the server is busy or the signal drops (17-12-2026: sign-ups
+      // were failing at class peak). "Already exists" (23505) means an earlier
+      // try did get through - that's a success, not a duplicate.
+      const { error } = await withRetry(() => supabase.from('parent_applications').insert({
         ...form,
         ...medicalPayload(form),
+        id: appIdRef.current,
         phone: '+44' + phone,
         secondary_phone: secPhone ? '+44' + secPhone : null,
         status: 'pending',
-      })
-      if (error) throw error
+      }))
+      if (error && error.code !== '23505') throw error
+      appIdRef.current = null
       setDone(true)
     } catch (err) {
-      alert('Submission failed: ' + err.message)
+      alert('Submission failed: ' + err.message + '\n\nYour details are still filled in - please wait a minute and press Submit again.')
     } finally { setBusy(false) }
   }
 

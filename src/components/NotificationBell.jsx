@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { supabase } from '../lib/supabase'
+import { useVisibleInterval } from '../hooks/useVisibleInterval'
 
 export default function NotificationBell({ userId }) {
   const [notes, setNotes]   = useState([])
@@ -12,9 +13,9 @@ export default function NotificationBell({ userId }) {
   useEffect(() => {
     if (!userId) return
     load()
-    const interval = setInterval(load, 60000)
-    return () => clearInterval(interval)
   }, [userId])   // eslint-disable-line react-hooks/exhaustive-deps
+  // Every minute, but only while the app is on screen (17-12-2026)
+  useVisibleInterval(() => load(), 60000, !!userId)
 
   async function load() {
     const { data, error } = await supabase

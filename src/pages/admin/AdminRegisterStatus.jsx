@@ -5,6 +5,7 @@ import { todayISO } from '../../lib/teacherAttendanceReport'
 import { notifyTeachersOfGroup } from '../../lib/notifications'
 import { logAction } from '../../lib/audit'
 import { useAuth } from '../../hooks/useAuth'
+import { useVisibleInterval } from '../../hooks/useVisibleInterval'
 
 
 export default function AdminRegisterStatus() {
@@ -74,11 +75,9 @@ export default function AdminRegisterStatus() {
     setLoading(false)
   }, [])
 
-  useEffect(() => {
-    load()
-    const interval = setInterval(load, 60000)
-    return () => clearInterval(interval)
-  }, [load])
+  useEffect(() => { load() }, [load])
+  // Every minute, but only while this page is on screen (17-12-2026)
+  useVisibleInterval(load, 60000)
 
   if (loading) return <div className="spinner" />
 
