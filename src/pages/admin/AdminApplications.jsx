@@ -9,6 +9,7 @@ import { loadFormerStaff, formerStaffNameMap } from '../../lib/formerStaff'
 import { medicalStatus, MEDICAL_STATUS_LABEL, hasMedicalNotes } from '../../lib/medical'
 import { todayISO } from '../../lib/teacherAttendanceReport'
 import { isTeachingStaff } from '../../lib/staff'
+import { withRetry } from '../../lib/retry'
 
 function pendingFirst(list) {
   return [...list].sort((a, b) => {
@@ -47,6 +48,7 @@ export default function AdminApplications({ readOnly }) {
   const [teacherMap, setTeacherMap] = useState({})
   const [userMap, setUserMap]       = useState({})
   const [loading, setLoading]       = useState(true)
+  const [loadError, setLoadError]   = useState(null)   // shown with a Retry button
   const [busy, setBusy]             = useState(null)
   const [showGroupsSidebar, setShowGroupsSidebar] = useState(false)  // mobile only — desktop always shows it
 
@@ -54,20 +56,27 @@ export default function AdminApplications({ readOnly }) {
 
   async function load(withDbs = canSeeDbs) {
     try {
-      const [{ data: sa }, { data: ta }, { data: gr }, { data: tr }, { data: rm }, { data: us }, { data: tg }, former] = await Promise.all([
-        supabase.from('parent_applications').select('*').order('created_at', { ascending: false }),
-        supabase.from('teacher_applications')
+      // Each list is retried if the server is busy. If one still fails, keep
+      // what's on screen and say so with a Retry button - before 17-12-2026 a
+      // failure just showed empty lists, as if there were no applications.
+      const formerP = loadFormerStaff()   // never fails - [] on error
+      const results = await Promise.all([
+        withRetry(() => supabase.from('parent_applications').select('*').order('created_at', { ascending: false })),
+        withRetry(() => supabase.from('teacher_applications')
           .select(withDbs ? '*' : 'id, full_name, email, phone, preferred_group, experience, status, reviewed_at, created_at, auth_user_id, assigned_group_id, reviewed_by')
-          .order('created_at', { ascending: false }),
-        supabase.from('groups').select('id, name, teacher_id, students(date_of_birth)').eq('active', true).order('name'),
-        supabase.from('transfer_requests').select('*, students(date_of_birth, medical_notes)')
-          .eq('request_type', 'transfer').order('created_at', { ascending: false }),
-        supabase.from('transfer_requests').select('*, students(date_of_birth, medical_notes, archived_at, archived_by_name)')
-          .eq('request_type', 'removal').order('created_at', { ascending: false }),
-        supabase.from('users').select('id, name, role, extra_roles'),
-        supabase.from('teacher_groups').select('teacher_id, group_id, role'),
-        loadFormerStaff(),
+          .order('created_at', { ascending: false })),
+        withRetry(() => supabase.from('groups').select('id, name, teacher_id, students(date_of_birth)').eq('active', true).order('name')),
+        withRetry(() => supabase.from('transfer_requests').select('*, students(date_of_birth, medical_notes)')
+          .eq('request_type', 'transfer').order('created_at', { ascending: false })),
+        withRetry(() => supabase.from('transfer_requests').select('*, students(date_of_birth, medical_notes, archived_at, archived_by_name)')
+          .eq('request_type', 'removal').order('created_at', { ascending: false })),
+        withRetry(() => supabase.from('users').select('id, name, role, extra_roles')),
+        withRetry(() => supabase.from('teacher_groups').select('teacher_id, group_id, role')),
       ])
+      const failed = results.find(r => r.error)
+      if (failed) throw failed.error
+      const [{ data: sa }, { data: ta }, { data: gr }, { data: tr }, { data: rm }, { data: us }, { data: tg }] = results
+      const former = await formerP
       const teacherUsers = (us || []).filter(isTeachingStaff)
       const tMap = Object.fromEntries(teacherUsers.map(u => [u.id, u.name]))
       setTeacherMap(tMap)
@@ -80,8 +89,10 @@ export default function AdminApplications({ readOnly }) {
       setGroups((gr || []).map(g => ({ ...g, teacherName: teacherLabels[g.id] })))
       setTransfers(pendingFirst(tr || []))
       setRemovals(pendingFirst(rm || []))
+      setLoadError(null)
     } catch (err) {
       console.error('Applications load error:', err)
+      setLoadError(err?.message || 'Could not load')
     } finally {
       setLoading(false)
     }
@@ -379,6 +390,17 @@ export default function AdminApplications({ readOnly }) {
   return (
     <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
       <div style={{ flex: 1, minWidth: 0 }}>
+      {loadError && (
+        <div role="alert" style={{ background: '#fef3c7', border: '1px solid #f59e0b', color: '#78350f',
+          borderRadius: 8, padding: '10px 12px', marginBottom: 12, display: 'flex', gap: 10,
+          alignItems: 'center', flexWrap: 'wrap', fontSize: '.85rem' }}>
+          <span style={{ flex: 1, minWidth: 200 }}>
+            Couldn't load the latest applications - the server is busy or the connection dropped.
+            {' '}What's shown may be out of date.
+          </span>
+          <button className="btn btn-sm" onClick={() => load()}>Retry</button>
+        </div>
+      )}
       <button className="groups-sidebar-toggle-btn btn btn-outline btn-sm"
         onClick={() => setShowGroupsSidebar(true)}>
         📋 Groups Reference

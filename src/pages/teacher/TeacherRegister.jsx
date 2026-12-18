@@ -7,6 +7,7 @@ import { logAction } from '../../lib/audit'
 import { loadGroupStudents, loadPunjabiTeacherResolver, loadExtraClassEnrollments } from '../../lib/classRoster'
 import { CLASS_META, loadClassTypes } from '../../lib/classTypes'
 import { todayISO } from '../../lib/teacherAttendanceReport'
+import { withRetry } from '../../lib/retry'
 
 const AVATARS = ['#6366f1','#ec4899','#f59e0b','#10b981','#3b82f6','#8b5cf6','#ef4444','#14b8a6']
 const color = (i) => AVATARS[i % AVATARS.length]
@@ -67,6 +68,9 @@ export default function TeacherRegister() {
   const savingRef    = useRef(null)
   const creatingRef  = useRef(null)   // { key, promise } while a register is being created
   const notesRef     = useRef({})
+  // Per child: a number that goes up on every tap, so a slow/retried save
+  // can tell a newer tap has replaced it (and must not undo or overwrite it)
+  const markSeqRef   = useRef({})
   const selectedGroupRef = useRef(null)
   // Latest group/date asked for. A slow answer for a group or date the
   // teacher has already switched away from must be ignored - otherwise the
@@ -306,15 +310,17 @@ export default function TeacherRegister() {
     if (creatingRef.current?.key === key) return creatingRef.current.promise
     const groupId = selectedGroupId, sessionDate = date
     const promise = (async () => {
-      const { data, error } = await supabase
+      // Retried when the server is busy; if an earlier try actually got
+      // through, the retry gets "already exists" and we use that register
+      const { data, error } = await withRetry(() => supabase
         .from('attendance_sessions')
         .insert({ group_id: groupId, session_date: sessionDate, teacher_id: profile.id })
-        .select('id').single()
+        .select('id').single())
       if (!error) return data.id
       // Another teacher of this group created it a moment ago - use theirs
       if (error.code === '23505') {
-        const { data: existing, error: e2 } = await supabase.from('attendance_sessions')
-          .select('id').eq('group_id', groupId).eq('session_date', sessionDate).single()
+        const { data: existing, error: e2 } = await withRetry(() => supabase.from('attendance_sessions')
+          .select('id').eq('group_id', groupId).eq('session_date', sessionDate).single())
         if (e2) throw e2
         return existing.id
       }
@@ -354,34 +360,40 @@ export default function TeacherRegister() {
     })
     setSaveState('saving')
     clearTimeout(savingRef.current)
+    const seq = (markSeqRef.current[studentId] || 0) + 1
+    markSeqRef.current[studentId] = seq
+    const stillLatest = () => markSeqRef.current[studentId] === seq
+    const detail = `${studentName}: ${newStatus || 'cleared'} (${date})`
     try {
-      if (newStatus === null) {
-        if (sessionId) {
-          const { error } = await supabase.from('attendance_records')
-            .delete().eq('session_id', sessionId).eq('student_id', studentId)
-          if (error) throw error
-        }
-      } else {
-        const sid = await ensureSession()
+      // Saved through save_attendance_marks (supabase/fast-attendance-save.sql):
+      // one quick permission check + the audit line in the same request,
+      // retried if the server is busy - unless a newer tap on this child
+      // has replaced it
+      let sid = sessionId
+      if (newStatus !== null) {
+        sid = await ensureSession()
         if (!sid) throw new Error('the register could not be created')
-        const { error } = await supabase.from('attendance_records').upsert({
-          session_id:   sid,
-          student_id:   studentId,
-          group_id:     selectedGroupId,
-          session_date: date,
-          status:       newStatus,
-          notes:        notesRef.current[studentId] || null,
-          // Marked here by this register's teacher - no longer just a copy
-          synced_from_class_type: null,
-        }, { onConflict: 'session_id,student_id' })
-        if (error) throw error
       }
+      if (sid) {
+        const { error, superseded } = await withRetry(() => supabase.rpc('save_attendance_marks', {
+          p_session_id:   sid,
+          p_marks:        [{ student_id: studentId, status: newStatus, notes: newStatus === null ? null : (notesRef.current[studentId] || null) }],
+          p_audit_action: 'Marked attendance',
+          p_audit_detail: detail,
+        }), { shouldContinue: stillLatest })
+        if (superseded) return   // a newer tap on this child takes over
+        if (error) throw error
+      } else {
+        // Clearing a child on a register that was never created - nothing to delete
+        logAction(profile, 'Marked attendance', detail).catch(() => {})
+      }
+      if (!stillLatest()) return
       if (syncedFrom[studentId]) setSyncedFrom(prev => { const n = { ...prev }; delete n[studentId]; return n })
-      logAction(profile, 'Marked attendance', `${studentName}: ${newStatus || 'cleared'} (${date})`).catch(() => {})
       setSaveState('saved')
       savingRef.current = setTimeout(() => setSaveState('idle'), 2000)
     } catch (err) {
       logAction(profile, 'Marked attendance', `${studentName}: ${err.message}`, false).catch(() => {})
+      if (!stillLatest()) return   // a newer tap on this child is in charge of the screen now
       setSaveState('error')
       // Put the row back how it was, so the screen never shows a mark that
       // isn't actually saved
@@ -414,6 +426,11 @@ export default function TeacherRegister() {
     if (!targets.length) return
     if (!confirm(`Mark ${targets.length} unmarked ${targets.length === 1 ? 'child' : 'children'} as Present?\n\nYou can then tap anyone who is Late, Absent or on Holiday.`)) return
     const ids = targets.map(st => st.id)
+    // Each child gets a new tap number; if the teacher taps one of them while
+    // this is still saving/retrying, that child is left to their own tap
+    const seqs = {}
+    ids.forEach(id => { seqs[id] = (markSeqRef.current[id] || 0) + 1; markSeqRef.current[id] = seqs[id] })
+    const stillMine = () => ids.filter(id => markSeqRef.current[id] === seqs[id])
     setBulkBusy(true)
     setAttendance(prev => {
       const next = { ...prev }
@@ -425,25 +442,26 @@ export default function TeacherRegister() {
     try {
       const sid = await ensureSession()
       if (!sid) throw new Error('the register could not be created')
-      const { error } = await supabase.from('attendance_records').upsert(ids.map(id => ({
-        session_id:   sid,
-        student_id:   id,
-        group_id:     selectedGroupId,
-        session_date: date,
-        status:       'present',
-        notes:        notesRef.current[id] || null,
-        synced_from_class_type: null,
-      })), { onConflict: 'session_id,student_id' })
+      const { error } = await withRetry(() => {
+        const mine = stillMine()
+        if (!mine.length) return { data: null, error: null }   // every child re-tapped meanwhile
+        return supabase.rpc('save_attendance_marks', {
+          p_session_id:   sid,
+          p_marks:        mine.map(id => ({ student_id: id, status: 'present', notes: notesRef.current[id] || null })),
+          p_audit_action: 'Marked all unmarked present',
+          p_audit_detail: `${groupName || selectedGroupId}: ${mine.length} students (${date})`,
+        })
+      })
       if (error) throw error
-      logAction(profile, 'Marked all unmarked present', `${groupName || selectedGroupId}: ${ids.length} students (${date})`).catch(() => {})
       setSaveState('saved')
       savingRef.current = setTimeout(() => setSaveState('idle'), 2000)
     } catch (err) {
       logAction(profile, 'Marked all unmarked present', `${groupName || selectedGroupId}: ${err.message}`, false).catch(() => {})
       setSaveState('error')
+      const mine = new Set(stillMine())
       setAttendance(prev => {
         const next = { ...prev }
-        ids.forEach(id => { if (next[id] === 'present') delete next[id] })
+        ids.forEach(id => { if (mine.has(id) && next[id] === 'present') delete next[id] })
         return next
       })
       alert(`Not saved: ${err.message}\n\nNobody was marked. Please try again. If it keeps failing, check the wifi.`)

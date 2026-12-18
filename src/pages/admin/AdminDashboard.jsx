@@ -9,6 +9,11 @@ import AdminRegisterStatus from './AdminRegisterStatus'
 import AdminVerificationStatus from './AdminVerificationStatus'
 import { todayISO, localISO } from '../../lib/teacherAttendanceReport'
 import { fetchAll } from '../../lib/fetchAll'
+import { useVisibleInterval } from '../../hooks/useVisibleInterval'
+
+// Live widget refresh. Was 30 s; 60 s and paused while hidden since
+// 17-12-2026 to take load off the server at class peak.
+const LIVE_REFRESH_S = 60
 
 
 function getLastWeekend() {
@@ -49,25 +54,28 @@ function LiveAttendanceWidget({ classTypesMeta }) {
   const [totals,      setTotals]      = useState(null)
   const [lastRefresh, setLastRefresh] = useState(null)
   const [refreshing,  setRefreshing]  = useState(false)
-  const [countdown,   setCountdown]   = useState(30)
-  const countRef = useRef(30)
+  const [countdown,   setCountdown]   = useState(LIVE_REFRESH_S)
+  const countRef = useRef(LIVE_REFRESH_S)
+  const isLiveDate = date === todayISO()
 
   useEffect(() => {
     const isLive = date === todayISO()
     loadData(date)
     if (!isLive) return
-    const data = setInterval(() => loadData(todayISO()), 30000)
+    // On-screen countdown only - doesn't touch the server
     const tick  = setInterval(() => {
       countRef.current = Math.max(0, countRef.current - 1)
       setCountdown(countRef.current)
     }, 1000)
-    return () => { clearInterval(data); clearInterval(tick) }
+    return () => clearInterval(tick)
   }, [date])
+  // Server refresh: only while this page is on screen
+  useVisibleInterval(() => loadData(todayISO()), LIVE_REFRESH_S * 1000, isLiveDate)
 
   async function loadData(targetDate) {
     const isLive = targetDate === todayISO()
     setRefreshing(true)
-    if (isLive) { countRef.current = 30; setCountdown(30) }
+    if (isLive) { countRef.current = LIVE_REFRESH_S; setCountdown(LIVE_REFRESH_S) }
     try {
       const [{ data: grpRows }, { data: stuRows }, { data: recRows }, { data: scRows }] = await Promise.all([
         supabase.from('groups').select('id, name').eq('active', true).order('name'),
