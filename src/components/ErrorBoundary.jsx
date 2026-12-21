@@ -1,4 +1,5 @@
 import { Component } from 'react'
+import { isStaleVersionError, reloadForNewVersion } from '../lib/staleVersion.js'
 
 export default class ErrorBoundary extends Component {
   constructor(props) {
@@ -7,15 +8,25 @@ export default class ErrorBoundary extends Component {
   }
 
   static getDerivedStateFromError(error) {
-    return { error }
+    return { error, reloading: isStaleVersionError(error) }
   }
 
   componentDidCatch(error, info) {
     console.error('App crashed:', error, info.componentStack)
+    // Old copy of the app after an update - reload once to get the new one
+    if (isStaleVersionError(error) && !reloadForNewVersion()) this.setState({ reloading: false })
   }
 
   render() {
     if (!this.state.error) return this.props.children
+    if (this.state.reloading) {
+      return (
+        <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center',
+          background: '#f1f5f9', color: '#64748b', fontSize: '.9rem' }}>
+          Updating to the latest version…
+        </div>
+      )
+    }
 
     const msg = this.state.error?.message || String(this.state.error)
 
